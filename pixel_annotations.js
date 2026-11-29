@@ -71,7 +71,7 @@ function refresh(editor){
  tools.canvas.width=size;tools.canvas.height=size;tools.canvas.style.width=(size*zoom)+'px';tools.canvas.style.height=(size*zoom)+'px';
  tools.group.value=card.group_id;tools.split.value=card.split;
  tools.group.disabled=groupLocked(card);tools.split.disabled=groupLocked(card);
- tools.status.textContent=(card.split==='validation'?'Reserved validation':'Development')+' · '+card.annotations.length+' marks'+(card.previously_reviewed?' · Previously reviewed: development only.':'')+(card.result.analysis_mode!=='whitening_classification'?' · Marking is available, but tuning needs a run made with edge_classifier.':'');
+ tools.status.textContent=(card.split==='validation'?'Reserved validation':'Development')+' · '+card.annotations.length+' marks'+(card.previously_reviewed?' · Previously reviewed: development only.':'')+(card.result.analysis_mode==='candidate_detection_only'?' · Marking is available, but tuning needs a run made with edge_classifier.':'');
  tools.marks.replaceChildren();
  for(const a of card.annotations.filter(a=>a.corner===tools.corner.value)){
   const li=document.createElement('li');li.textContent=a.label.replace('_',' ')+(a.candidate_id!==undefined?' — candidate '+a.candidate_id:' — drawn region');

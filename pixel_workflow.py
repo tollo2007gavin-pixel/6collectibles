@@ -83,6 +83,15 @@ def main():
     state=json.loads(run.read_text(encoding='utf-8-sig'))
     batch=build_batch(run_root.resolve(),state,embed=True)
     batch['cards']=batch['cards'][:config['max_listings']]
+    if '--box-review' in sys.argv:
+        from box_review import write_review
+        count = write_review(batch, output)
+        message = f'Prepared {count} corner sheets from {len(batch["cards"])} listings. Download the box-review artifact, extract it and open review.html.'
+        print(message)
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as summary:
+                print(message,file=summary)
+        return
     text=json.dumps(batch).replace('<','\\u003c')
     source_html=output/'source.html'
     source_html.write_text('<script id="batch-data" type="application/json">'+text+

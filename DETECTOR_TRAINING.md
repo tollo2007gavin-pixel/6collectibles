@@ -12,7 +12,7 @@ Local training uses your computer's time and electricity. TorchVision distribute
 
 ## Add your next batch
 
-1. Run **Test pixel whitening candidates** as usual. Open the downloaded review and inspect all four corners of each included card. Click a candidate for a real chip or draw one green box per missed chip. If a whole card is clean, write **No whitening** in its notes. Mark unclear spots **Uncertain**; the trainer skips those corners. Leave completely unreviewed cards blank.
+1. Run **Actions → Collect cards for box review**. Download the box-review artifact, extract it and open review.html. Open the downloaded review and inspect all four corners of each included card. Draw one green box per chip. If a whole card is clean, write **No whitening** in its notes. Mark unclear spots **Uncertain**; the trainer skips those corners. Leave completely unreviewed cards blank.
 2. Click **Save for detector training (.html)**, then move that file from Downloads to **detector_workspace → reviews**. On older pages, use **Save local photo backup** or **Save marked review with photos**. Keep the files from earlier batches there too.
 3. Double-click the launcher again. Choose **2** to continue your latest checkpoint with the accumulated reviews. Choose **1** when you want a fresh model starting from the initial weights.
 

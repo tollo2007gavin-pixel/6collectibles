@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def add_annotations(page, results, batch):
+def add_annotations(page, results, batch, box_only=False):
     if 'id="pixel-annotation-state"' in page:
         return page
     available={c['number'] for c in batch['cards']
@@ -39,6 +39,10 @@ def add_annotations(page, results, batch):
 <p>Use the same group for every photo of the same physical card. Reserve unfamiliar cards before marking them. Previously discussed cards belong in development. Group and split lock once labeling begins.</p></details>
 <p data-tool="status" role="status"></p><ol data-tool="marks"></ol>
 </details>'''
+        if box_only:
+            start = editor.index('<p>Check all four corners.')
+            editor = editor[:start] + '<p>Draw one green box around each chip. Check all four corners. For a clean card, write No whitening in its notes.</p>' + editor[editor.index('</p>', start)+4:]
+            editor = editor.replace('<label><input data-tool="show-candidates"', '<label hidden><input data-tool="show-candidates"')
         heading=f'<h2>Card {number}</h2>'
         page=page.replace(heading,heading+editor,1)
     controls='''<div id="pixel-annotation-controls">
@@ -57,12 +61,17 @@ def add_annotations(page, results, batch):
 <label>Import labels <input type="file" id="pixel-label-import" accept=".json,.gz,application/json,application/gzip"></label>
 </details>
 </div>'''
+    if box_only:
+        controls = controls.replace('<details><summary>Compare pixel rules on GitHub', '<details hidden><summary>Compare pixel rules on GitHub')
     # Keep the earlier notes-only download accessible without competing with the boxes export.
     marker='<div id="pixel-review-notes-controls"'
     if marker in page:
         start=page.index(marker)
         end=page.index('</div>',start)+len('</div>')
-        page=page[:start]+controls+'<details><summary>Notes-only export</summary>'+page[start:end]+'</details>'+page[end:]
+        if box_only:
+            page=page[:start]+controls+page[end:]
+        else:
+            page=page[:start]+controls+'<details><summary>Notes-only export</summary>'+page[start:end]+'</details>'+page[end:]
     if 'id="pixel-annotation-controls"' not in page:
         page=controls+page
     identities=sorted((str(c['listing']), c['source_sha256']) for c in cards)
@@ -78,5 +87,6 @@ def add_annotations(page, results, batch):
 #pixel-annotation-controls{padding:12px;background:#e9f3fa;border:1px solid #779;margin:12px 0}
 #pixel-label-save{padding:8px 14px;background:#175a37;color:white;border:0;border-radius:4px;font-weight:600;cursor:pointer}
 .pixel-annotation-editor li button{margin-left:8px}
+[hidden]{display:none!important}
 </style>'''
     return page+style+'<script id="pixel-annotation-state" type="application/json">'+data+'</script><script>'+script+'</script>'
