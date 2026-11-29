@@ -47,6 +47,7 @@ class Settings:
     gx_cards_csv: str = "gx_border/data/cards.csv"
     shuffle_cards: bool = True
     random_seed: int | None = 53
+    box_review_sampling: bool = False
     skip_previous_listings: bool = False
     centering_max_side_pct: float = 53.0
     allow_angular_variance: bool = True
@@ -326,16 +327,30 @@ def local_candidates(s, seen, state):
                {"additionalImages": [{"imageUrl": str(p)} for p in photos if p != front]})
 
 
+def listing_pages(s, client, card):
+    page_size = 100 if s.box_review_sampling else 200
+    for offset in range(0, s.max_candidates_per_card, page_size):
+        limit = min(page_size, s.max_candidates_per_card - offset)
+        page = client.search(card["search_query"], offset=offset, limit=limit,
+                             age_hours=s.max_listing_age_hours,
+                             card_id=card["id"] if card["border_type"] == "yellow" else None)
+        yield page
+        if not page.get("next"):
+            break
+
+
 def ebay_candidates(s, client, cards, seen, state):
     counts = Counter(str(r.get("card_id")) for r in state["records"])
     for card in cards:
         entry = border_routing.validate_route(dict(card_id=card["id"], border_type=card.get("border_type")))
         if counts[card["id"]] >= s.max_listings_per_card:
             continue
-        for offset in range(0, s.max_candidates_per_card, 200):
-            limit = min(200, s.max_candidates_per_card - offset)
-            page = client.search(card["search_query"], offset=offset, limit=limit,
-                                 age_hours=s.max_listing_age_hours, card_id=card["id"] if card["border_type"] == "yellow" else None)
+        pages = listing_pages(s, client, card)
+        if s.box_review_sampling:
+            pool = [item for page in pages for item in page.get("itemSummaries", [])]
+            random.SystemRandom().shuffle(pool)
+            pages = [{"itemSummaries": pool}]
+        for page in pages:
             for summary in page.get("itemSummaries", []):
                 if counts[card["id"]] >= s.max_listings_per_card:
                     break
@@ -477,6 +492,8 @@ def run(s, *, client_factory=None, processor=front_worker, preparer=prepare_back
     save()
     print(f"Results: {out}\nMode: {s.pipeline}; maximum listings: {s.max_listings}; paid card cap: {s.max_whitening_cards}", flush=True)
     seen = {r["item_id"] for r in state["records"]}
+    if s.box_review_sampling:
+        seen.update(json.loads(path_at_root("box_review_history.json").read_text(encoding="utf-8")))
     if s.skip_previous_listings:
         seen |= previous_ids(root)
     client, pool, pending = None, None, deque()

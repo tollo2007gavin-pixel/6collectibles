@@ -68,7 +68,10 @@ def main():
         source=output/'source_runs'
         env=dict(os.environ)
         env.pop('OPENAI_API_KEY',None)
-        env['CARD_RUN_INPUTS']=json.dumps(detection_inputs(config,source))
+        inputs = detection_inputs(config,source)
+        if '--box-review' in sys.argv:
+            inputs.update(box_review_sampling=True, random_seed=None, max_candidates_per_card=500)
+        env['CARD_RUN_INPUTS']=json.dumps(inputs)
         subprocess.run([sys.executable,str(ROOT/'run_cards.py')],cwd=ROOT,env=env,check=True)
     runs=list(source.glob('**/_audit/run.json'))
     if len(runs)!=1:
@@ -86,6 +89,10 @@ def main():
     if '--box-review' in sys.argv:
         from box_review import write_review
         count = write_review(batch, output)
+        history = ROOT/'box_review_history.json'
+        used = set(json.loads(history.read_text(encoding='utf-8')))
+        used.update(r['item_id'] for r in state['records'])
+        history.write_text(json.dumps(sorted(used), indent=2)+'\n', encoding='utf-8')
         message = f'Prepared {count} corner sheets from {len(batch["cards"])} listings. Download the box-review artifact, extract it and open review.html.'
         print(message)
         if os.environ.get('GITHUB_STEP_SUMMARY'):

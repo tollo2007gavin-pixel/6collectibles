@@ -18,15 +18,22 @@ on:
         default: '[]'
 
 permissions:
-  contents: read
+  contents: write
   actions: read
+
+concurrency:
+  group: collect-box-review-history
+  cancel-in-progress: false
 
 jobs:
   collect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -37,6 +44,13 @@ jobs:
           EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
           EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
         run: python pixel_workflow.py --box-review
+      - name: Save listing history before delivering the batch
+        run: |
+          git add -- box_review_history.json
+          if ! git diff --cached --quiet; then
+            git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Remember box review listings from run ${{ github.run_id }}"
+            git push origin HEAD:main
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: box-review-${{ github.run_number }}
