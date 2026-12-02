@@ -71,10 +71,7 @@ def reserve(kind, key):
 
 
 def send(listing, confirmed):
-    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_REF") != "refs/heads/main":
-        raise ValueError("Run the live send from the GitHub Actions workflow on main")
-    if not confirmed or not re.fullmatch(r"[0-9]{12}", listing):
-        raise ValueError("Enter one 12-digit listing ID and confirm that sharper photos are needed")
+    validate_send(listing, confirmed)
     item_id = f"v1|{listing}|0"
     client = yellow.EbayClient(ROOT)
     try:
@@ -95,6 +92,24 @@ def send(listing, confirmed):
     finally:
         client.close()
 
+    return send_request(listing, seller)
+
+
+def validate_send(listing, confirmed):
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_REF") != "refs/heads/main":
+        raise ValueError("Run the live send from the GitHub Actions workflow on main")
+    if not confirmed or not re.fullmatch(r"[0-9]{12}", listing):
+        raise ValueError("Enter one 12-digit listing ID and confirm that sharper photos are needed")
+
+
+def send_direct(listing, seller, confirmed):
+    validate_send(listing, confirmed)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", seller):
+        raise ValueError("Enter the exact eBay username of the seller on the listing")
+    return send_request(listing, seller)
+
+
+def send_request(listing, seller):
     api = EbayMessages.configured("production")
     if api.has_conversation(other_party_username=seller) or api.has_conversation(
         reference_type="LISTING", reference_id=listing
@@ -117,10 +132,11 @@ def send(listing, confirmed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("screen", "check", "send"))
+    parser.add_argument("mode", choices=("screen", "check", "send", "direct"))
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5)
     parser.add_argument("--border", choices=("yellow", "gx", "all"), default="yellow")
     parser.add_argument("--listing", default="")
+    parser.add_argument("--seller", default="")
     parser.add_argument("--photos-needed", action="store_true")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
@@ -131,6 +147,8 @@ def main():
             lines = ["eBay accepted a read-only Production Message API request."]
         elif args.mode == "screen":
             lines = screen(args.count, args.border)
+        elif args.mode == "direct":
+            lines = send_direct(args.listing, args.seller, args.photos_needed)
         else:
             lines = send(args.listing, args.photos_needed)
     except requests.HTTPError as error:
