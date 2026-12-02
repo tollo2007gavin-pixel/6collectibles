@@ -1,0 +1,108 @@
+name: Test eBay seller messaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Screen listings, check the account connection, or send one photo request
+        type: choice
+        options: [screen, check, send]
+        default: screen
+      max_listings:
+        description: Listings to screen (1 to 20)
+        type: number
+        default: 5
+      border:
+        description: Approved listing searches to use in screen mode
+        type: choice
+        options: [yellow, gx, all]
+        default: yellow
+      listing_id:
+        description: 12-digit eBay listing ID for send mode
+        type: string
+      photos_needed:
+        description: I reviewed this listing and it needs sharper photos of the back corners
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebay-seller-messaging-pilot
+  cancel-in-progress: false
+
+jobs:
+  screen:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'screen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements_runner.txt
+      - name: Screen real listings
+        env:
+          EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
+          EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
+          COUNT: ${{ inputs.max_listings }}
+          BORDER: ${{ inputs.border }}
+        run: python seller_message_pilot.py screen --count "$COUNT" --border "$BORDER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ebay-message-screen
+          path: outputs/seller_message_pilot/screen.json
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements_runner.txt
+      - name: Verify the Production token with a read-only request
+        env:
+          EBAY_PRODUCTION_MESSAGE_USER_TOKEN: ${{ secrets.EBAY_PRODUCTION_MESSAGE_USER_TOKEN }}
+          EBAY_PRODUCTION_MESSAGE_REFRESH_TOKEN: ${{ secrets.EBAY_PRODUCTION_MESSAGE_REFRESH_TOKEN }}
+          EBAY_PRODUCTION_CLIENT_ID: ${{ secrets.EBAY_PRODUCTION_CLIENT_ID || secrets.EBAY_CLIENT_ID }}
+          EBAY_PRODUCTION_CLIENT_SECRET: ${{ secrets.EBAY_PRODUCTION_CLIENT_SECRET || secrets.EBAY_CLIENT_SECRET }}
+        run: python seller_message_pilot.py check
+
+  send:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'send'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements_runner.txt
+      - name: Recheck the listing and send one request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
+          EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
+          EBAY_PRODUCTION_MESSAGE_USER_TOKEN: ${{ secrets.EBAY_PRODUCTION_MESSAGE_USER_TOKEN }}
+          EBAY_PRODUCTION_MESSAGE_REFRESH_TOKEN: ${{ secrets.EBAY_PRODUCTION_MESSAGE_REFRESH_TOKEN }}
+          EBAY_PRODUCTION_CLIENT_ID: ${{ secrets.EBAY_PRODUCTION_CLIENT_ID || secrets.EBAY_CLIENT_ID }}
+          EBAY_PRODUCTION_CLIENT_SECRET: ${{ secrets.EBAY_PRODUCTION_CLIENT_SECRET || secrets.EBAY_CLIENT_SECRET }}
+          LISTING_ID: ${{ inputs.listing_id }}
+          PHOTOS_NEEDED: ${{ inputs.photos_needed }}
+        run: |
+          if [[ "$PHOTOS_NEEDED" != true ]]; then
+            echo "::error::Confirm that this listing needs sharper corner photos."
+            exit 1
+          fi
+          python seller_message_pilot.py send --listing "$LISTING_ID" --photos-needed
