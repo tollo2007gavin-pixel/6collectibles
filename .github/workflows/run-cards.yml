@@ -18,6 +18,11 @@ on:
         type: choice
         options: [validated_whitening, shared_baseline]
         default: validated_whitening
+      whitening_method:
+        description: 'Whitening model for api and both modes'
+        type: choice
+        options: [sol_october_uncached, luna]
+        default: sol_october_uncached
       replay_run_id:
         description: 'Detection only: previous GitHub run ID to reuse saved originals; blank = new eBay listings'
         type: string
@@ -56,7 +61,7 @@ on:
         type: number
         default: 0
       max_whitening_cards:
-        description: 'Maximum paid whitening evaluations (up to 3 API calls each)'
+        description: 'Maximum paid whitening evaluations (one Sol response or up to three Luna responses per card)'
         type: number
         default: 15
       prepare_api_only:
@@ -111,7 +116,7 @@ jobs:
       - name: Check settings and reference files
         run: python run_cards.py --check
       - name: Check whitening and back-photo handling (offline)
-        run: python -m unittest test_luna_whitening test_back_photo_fallback test_card_runner test_card_review test_whitening_geometry test_review_corners test_detection_mode
+        run: python -m unittest test_luna_whitening test_sol_whitening test_back_photo_fallback test_card_runner test_card_review test_whitening_geometry test_review_corners test_detection_mode
       - name: Check review interactions (offline)
         run: node test_card_review_ui.js
       - name: Run selected pipelines

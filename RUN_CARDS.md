@@ -2,8 +2,7 @@
 
 **One entry file: `run_cards.py`.** Edit its `SETTINGS` block and press Run in VS Code,
 or use the GitHub Actions form. The same production code runs in either place.
-The runner uses the reviewed Luna pipeline and current yellow-border pipeline;
-the older OpenCV whitening scores and alternative provider experiments are not used.
+The runner uses the reviewed whitening and centering pipelines.
 It also includes the [guarded GX pipeline](gx_border/README.md). Choose
 `border_type="yellow"`, `"gx"`, or `"all"`. `all` selects both approved catalogs;
 it never applies both fitters to the same card.
@@ -15,6 +14,7 @@ it never applies both fitters to the same card.
    Existing secrets with those exact names can be reused. Do not paste keys into code.
 2. Open **Actions → Run card pipeline → Run workflow**.
 3. Choose modes, listing limits, time window, card IDs, centering gate and API cap.
+   For whitening, the form defaults to `whitening_method=sol_october_uncached`.
 4. When finished, open the workflow run and download **card-results-N** under Artifacts.
    Extract the ZIP, then open the run's `review.html`. Keep its `_audit` folder beside it
    so the testing images load. Results are retained on GitHub for 14 days.
@@ -58,9 +58,11 @@ All relative file paths resolve from the repository, so Run works from other fol
 | `border_type="yellow"` | Only the 15 approved active yellow designs. |
 | `border_type="gx"` | Only the nine approved active GX designs in gx_border/data/cards.csv. |
 | `border_type="all"` | Both lists, each card dispatched to its assigned engine. Limits count the combined batch. |
-| `pipeline="both"` | Centering first. Only complete centering passes proceed to validated back preparation and Luna. |
+| `pipeline="both"` | Centering first. Only complete centering passes proceed to validated back preparation and whitening. |
 | `pipeline="centering"` | Front measurements and centering gate only. No whitening API calls. |
 | `pipeline="api"` | Back whitening only. No centering analysis or centering gate; an accepted card is **not** certified centered. |
+| `whitening_method="sol_october_uncached"` | One GPT-6 Sol inspection per card with caching disabled. The October rules count visible ink loss within the blue border, including marks separated from the edge. |
+| `whitening_method="luna"` | Luna consensus with two inspections and an adjudication call on disagreement. |
 | `output_mode="production"` | Main report/CSV/JSON list only accepted cards, with title, listing link, margins when measured, and brief whitening evidence. |
 | `output_mode="testing"` | Main report includes every analyzed listing, front overlay when available, usable original back, reasons, and whitening evidence. |
 | `centering_max_side_pct=53` | Both axes must be between 47 and 53. Setting 52.5 means 47.5–52.5. |
@@ -68,13 +70,13 @@ All relative file paths resolve from the repository, so Run works from other fol
 | `prepare_api_only=True` | Prepare/inspect back crops without paid API calls. In `both`/`api` these results remain undetermined, not accepted. |
 
 The quality gates are retained: hard exterior-background failures, unresolved axes,
-and excessive perspective cannot pass centering. Luna's ambiguous back crops,
+and excessive perspective cannot pass centering. Ambiguous back crops,
 `needs_review`, errors and invalid responses never pass whitening. The allowance
 is an operating policy, not a statistically calibrated confidence interval.
 
-Whitening retains the reviewed model, prompt, references, and two inspections plus
-an adjudication call on disagreement. A rejected listing is never repeatedly assessed
-to get a favorable answer. This checks visible back whitening, not authenticity or a grade.
+Sol uses the original back photo, the edge and corner sheet, the enlarged corner tips,
+and the same eight reference photos used in the benchmark. To select Sol locally,
+set `whitening_method="sol_october_uncached"` in `run_cards.py`. Whitening checks visible back condition.
 
 ## Fetching, limits and useful controls
 

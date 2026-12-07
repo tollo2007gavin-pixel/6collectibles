@@ -27,7 +27,8 @@ SETTINGS = Settings(
     centering_max_side_pct=53.0,      # 53 means 47/53 or better on BOTH axes
     allow_angular_variance=True,     # Existing +/−1 point overlap for qualifying angled photos
     target_passes=0,                 # 0 = process full batch; e.g. 3 = stop after three accepted
-    max_whitening_cards=15,          # Hard cap on paid card evaluations (up to 3 API calls each)
+    max_whitening_cards=15,          # Hard cap on paid card evaluations
+    whitening_method="luna",       # Use "sol_october_uncached" for one Sol inspection per card
     prepare_api_only=False,          # True builds crops without paid calls; never counts as a pass
     max_back_photos=8,               # Additional listing photos examined for a usable back
     references_json="luna_references.json",

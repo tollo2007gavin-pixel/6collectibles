@@ -1,4 +1,4 @@
-"""Configurable coordinator for the unchanged yellow and reviewed Luna pipelines."""
+"""Configurable coordinator for centering and back whitening."""
 from __future__ import annotations
 
 import argparse
@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "yellow_border"))
 import ebay_line_fit_test as yellow
 import luna_whitening as luna
 import providers
+import sol_whitening as sol
 import border_routing
 from yellow_batch_engine.measurement_screening import screen_axis
 
@@ -53,6 +54,7 @@ class Settings:
     allow_angular_variance: bool = True
     target_passes: int = 0
     max_whitening_cards: int = 15
+    whitening_method: str = "luna"
     prepare_api_only: bool = False
     max_back_photos: int = 8
     references_json: str = "luna_references.json"
@@ -72,6 +74,7 @@ def path_at_root(value):
 
 def validate(s):
     for name, choices in {"pipeline": {"both", "centering", "api", "detection"}, "detection_method": {"shared_baseline", "validated_whitening"},
+                          "whitening_method": {"luna", "sol_october_uncached"},
                           "border_type": {"yellow", "gx", "all"}, "source": {"ebay", "local"}, "output_mode": {"testing", "production"}}.items():
         if getattr(s, name) not in choices:
             raise ValueError(f"{name} must be one of {sorted(choices)}")
@@ -231,7 +234,7 @@ def prepare_back(client, detail, row, audit, s):
             "sheet": str(sheet), "tips": str(tips), "input_mode": "baseline_crops" if s.pipeline == "detection" and s.detection_method == "shared_baseline" else "validated_crops", "manifest": str(folder / "manifest.json")}
 
 
-def finish_listing(row, detail, client, audit, s, bank, state, save, *, preparer=prepare_back, classifier=luna.classify):
+def finish_listing(row, detail, client, audit, s, bank, state, save, *, preparer=prepare_back, classifier=None):
     border_routing.validate_route(row)
     row.update(status="undetermined", accepted=False, reason="not_finished")
     row["whitening"] = {"decision": "not_run"}
@@ -263,6 +266,8 @@ def finish_listing(row, detail, client, audit, s, bank, state, save, *, preparer
         row.update(reason="api_prepared_not_called", whitening={"decision": "not_run", "reason": "prepare_api_only"})
         return
     refs = luna.references(bank, packet["card_id"])
+    if classifier is None:
+        classifier = sol.classify if s.whitening_method == "sol_october_uncached" else luna.classify
     state["whitening_attempts"] += 1
     row["reason"] = "api_in_flight"
     save()  # Reserve the attempt before the paid call; interruption must not repeat it.
@@ -424,6 +429,7 @@ def checkpoint(out, state, s):
     accepted = [r for r in state["records"] if r.get("accepted")]
     shown = state["records"] if s.output_mode == "testing" else accepted
     summary = {"state": state["state"], "pipeline": s.pipeline, "output_mode": s.output_mode,
+               "whitening_method": s.whitening_method,
                "border_type": s.border_type, "border_counts": dict(Counter(r.get("border_type", "unknown") for r in state["records"])),
                "processed": len(state["records"]), "accepted": len(accepted),
                "outcomes": dict(Counter(r["status"] for r in state["records"])),
@@ -463,7 +469,7 @@ def previous_ids(root):
     return seen
 
 
-def run(s, *, client_factory=None, processor=front_worker, preparer=prepare_back, classifier=luna.classify):
+def run(s, *, client_factory=None, processor=front_worker, preparer=prepare_back, classifier=None):
     validate(s)
     if s.pipeline == "detection":
         s = replace(s, output_mode="testing", target_passes=0, prepare_api_only=True)

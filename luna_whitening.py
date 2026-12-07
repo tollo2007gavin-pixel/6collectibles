@@ -62,7 +62,8 @@ def request(context,sheet,tips,refs,claims=None):
  return {'model':MODEL,'messages':[{'role':'system','content':SYSTEM},{'role':'user','content':content}],'max_completion_tokens':10000,'reasoning_effort':'xhigh','response_format':{'type':'json_schema','json_schema':{'name':'whitening','strict':True,'schema':SCHEMA}}}
 def call(body):
  d=providers._post('https://api.openai.com/v1/chat/completions',body,{'Authorization':'Bearer '+os.environ['OPENAI_API_KEY']});u=d.get('usage',{});ti=u.get('prompt_tokens',0);to=u.get('completion_tokens',0);cached=u.get('prompt_tokens_details',{}).get('cached_tokens',0)
- c=d['choices'][0];result={'usage':u,'cost_usd':((ti-cached)*.1+cached*.01+to*.5)/1e6,'response_id':d.get('id'),'model':d.get('model'),'finish_reason':c.get('finish_reason')}
+ cost = ((ti-cached)*.1+cached*.01+to*.5)/1e6 if body['model'] == MODEL else providers.cost_usd(body['model'],ti,to)
+ c=d['choices'][0];result={'usage':u,'cost_usd':cost,'response_id':d.get('id'),'model':d.get('model'),'finish_reason':c.get('finish_reason')}
  try:
   a=json.loads(c['message'].get('content') or '')
   expected=body['response_format']['json_schema']['schema']['required']
