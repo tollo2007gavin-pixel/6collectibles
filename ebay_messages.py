@@ -1,9 +1,46 @@
 """Send queued seller actions through the eBay Commerce Message API."""
+from datetime import datetime, timezone
 import os
 import re
 from urllib.parse import quote
 
 import requests
+
+
+class ListingUnavailable(ValueError):
+    """The latest Browse response does not support contacting this seller."""
+
+
+def available_listing(client, listing, expected_seller):
+    """Fetch fresh details for the exact item immediately before authorizing a message."""
+    item = f"v1|{listing}|0"
+    try:
+        detail = client.details(item)
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (404, 410):
+            raise ListingUnavailable("Listing no longer available") from exc
+        raise
+    seller = (detail.get("seller") or {}).get("username")
+    if (detail.get("itemId") != item or not seller or not expected_seller
+            or seller.casefold() != expected_seller.casefold()):
+        raise ListingUnavailable("Listing or seller changed")
+    now = datetime.now(timezone.utc)
+    for key in ("itemStartDate", "itemEndDate"):
+        if key not in detail:
+            continue
+        try:
+            when = datetime.fromisoformat(detail[key].replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ListingUnavailable("Invalid listing date") from exc
+        if when.tzinfo is None or (when > now if key == "itemStartDate" else when <= now):
+            raise ListingUnavailable("Listing is not active")
+    for entry in detail.get("estimatedAvailabilities") or []:
+        if not isinstance(entry, dict) or entry.get("estimatedAvailabilityStatus") not in ("IN_STOCK", "LIMITED_STOCK"):
+            continue
+        quantity = entry.get("estimatedAvailableQuantity", 1)
+        if type(quantity) is int and quantity > 0:
+            return detail
+    raise ListingUnavailable("eBay did not confirm available stock")
 
 
 class EbayMessages:
@@ -62,10 +99,7 @@ class EbayMessages:
         return response.json()
 
     def perform(self, listing, kind, payload):
-        if kind == "archive":
-            endpoint = "/update_conversation"
-            body = {"conversationId":payload["thread"],"conversationType":"FROM_MEMBERS","conversationStatus":"ARCHIVE"}
-        elif kind in ("followup","clarification"):
+        if kind == "clarification":
             endpoint = "/send_message"
             body = {"conversationId":payload["thread"],"messageText":payload["text"]}
         elif kind == "request":

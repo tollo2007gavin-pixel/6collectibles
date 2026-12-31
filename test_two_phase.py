@@ -8,6 +8,16 @@ from unittest.mock import Mock, patch
 from PIL import Image
 import two_phase as pipeline
 import photo_quality as q
+import seller_message_pilot as pilot
+import requests
+from ebay_messages import EbayMessages, ListingUnavailable, available_listing
+
+
+def active(item):
+    return dict(itemId=item, seller={"username": "Seller"}, conditionId="4000",
+                conditionDescriptors=[dict(name="Card Condition", values=[dict(content="Near Mint or better")])],
+                itemEndDate="2099-01-01T00:00:00Z",
+                estimatedAvailabilities=[dict(estimatedAvailabilityStatus="IN_STOCK", estimatedAvailableQuantity=1)])
 
 
 def rating(clear=(), kind="closeup", edges="limited"):
@@ -19,6 +29,53 @@ def image(i):
     out = io.BytesIO()
     Image.new("RGB", (30, 30), (i, 0, 255)).save(out, "PNG")
     return out.getvalue()
+
+
+class AvailabilityTests(unittest.TestCase):
+    listing = "123456789012"
+
+    def test_confirmed_stock_required(self):
+        client = Mock()
+        item = f"v1|{self.listing}|0"
+        for fields in [
+            dict(itemId="different"), dict(seller=dict(username="someone_else")),
+            dict(itemEndDate="2020-01-01T00:00:00Z"), dict(itemEndDate="unknown"),
+            dict(itemStartDate="2098-01-01T00:00:00Z"), dict(estimatedAvailabilities=None),
+            dict(estimatedAvailabilities=[dict(estimatedAvailabilityStatus="OUT_OF_STOCK")]),
+            dict(estimatedAvailabilities=[dict(estimatedAvailabilityStatus="UNKNOWN")]),
+            dict(estimatedAvailabilities=[dict(estimatedAvailabilityStatus="IN_STOCK", estimatedAvailableQuantity=0)]),
+        ]:
+            with self.subTest(fields=fields):
+                client.details.return_value = dict(active(item), **fields)
+                with self.assertRaises(ListingUnavailable):
+                    available_listing(client, self.listing, "seller")
+        client.details.return_value = dict(active(item), estimatedAvailabilities=[
+            dict(estimatedAvailabilityStatus="IN_STOCK")])
+        self.assertEqual(available_listing(client, self.listing, "seller")["itemId"], item)
+
+    def test_direct_pilot_rechecks_before_reservation(self):
+        with patch.object(pilot, "validate_send"), patch.object(pilot, "reserve") as reserve, \
+                patch.object(pilot.yellow, "EbayClient") as client, \
+                patch.object(EbayMessages, "configured") as configured:
+            api = configured.return_value
+            api.has_conversation.return_value = False
+            client.return_value.details.side_effect = active
+            with self.assertRaises(ListingUnavailable):
+                pilot.send_direct(self.listing, "other_seller", True)
+            reserve.assert_not_called()
+            api.perform.assert_not_called()
+            api.perform.return_value = {"messageId":"receipt"}
+            pilot.send_direct(self.listing, "seller", True)
+            self.assertEqual(client.return_value.details.call_count, 2)
+            api.perform.assert_called_once()
+
+    def test_transport_refuses_old_reminder(self):
+        api = EbayMessages("offline", "sandbox")
+        self.addCleanup(api.http.close)
+        with patch.object(api.http, "post") as post:
+            with self.assertRaises(ValueError):
+                api.perform(self.listing, "followup", {"thread":"a", "text":"old"})
+            post.assert_not_called()
 
 
 class RoutingTests(unittest.TestCase):
@@ -41,7 +98,7 @@ class RoutingTests(unittest.TestCase):
         self.path = self.root / "original.png"
         self.path.write_bytes(image(0))
         self.packet = dict(ready=True, context=str(self.path), tips=str(self.path), sheet=str(self.path))
-        self.patch("two_phase.listing_detail", return_value=({}, "seller"))
+        self.client.details.side_effect = active
         self.real_photos = pipeline.listing_photos
         self.photos = self.patch("two_phase.listing_photos", return_value=(self.packet, [self.path]))
         self.real_sol = pipeline.sol.classify
@@ -138,16 +195,140 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.step()["status"], "closed")
         self.assertEqual(self.actions(), ["request"])
 
-    def test_promise(self):
+    def test_promise_never_reminds_or_archives(self):
         self.step()
         self.intent.return_value = "promise_photos"
         self.reply(text="I'll take pictures later")
-        with patch("two_phase.time.time", return_value=1767225660):
-            report = self.step()
-        self.assertEqual(report["due"], 1767225660 + 86400)
+        self.assertIsNone(self.step()["due"])
+        self.assertEqual(self.step()["status"], "awaiting_reply")
+        self.reply(1,2,3,4)
+        self.ratings = [rating([c]) for c in q.CORNERS]
+        self.assertEqual(self.step()["result"]["corner_source"], "seller_reply")
+        self.assertEqual(self.actions(), ["request"])
+
+    def test_old_reminders_cancelled_on_restart(self):
+        self.step()
+        with self.db:
+            self.db.execute("UPDATE cases SET status='archived',due=1")
+            for kind in ("archive", "followup"):
+                pipeline.enqueue(self.db, self.listing, kind, {})
+        self.db.close()
+        self.db = pipeline.database(self.root)
+        self.addCleanup(self.db.close)
+        report = self.step()
+        self.assertIsNone(report["due"])
+        self.assertEqual(report["status"], "awaiting_reply")
+        self.assertEqual(report["jobs"], dict(request="sent", archive="cancelled", followup="cancelled"))
+        self.assertEqual(self.actions(), ["request"])
+
+    def test_draft_rechecked_before_first_send(self):
+        self.step(False)
+        self.assertEqual(self.client.details.call_count, 1)
+        self.client.details.side_effect = lambda item: dict(active(item), estimatedAvailabilities=[])
+        self.assertEqual(self.step()["status"], "listing_unavailable")
+        self.assertEqual(self.client.details.call_count, 2)
+        self.step()
+        self.api.perform.assert_not_called()
+
+    def test_sold_before_clarification(self):
+        self.step()
+        self.intent.return_value = "ask_which_photos"
+        self.reply(text="Which views?")
+        self.client.details.side_effect = requests.HTTPError(response=Mock(status_code=404))
+        self.assertEqual(self.step()["status"], "listing_unavailable")
+        self.assertEqual(self.actions(), ["request"])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM sent_pause").fetchone())
+
+    def test_clarification_when_asked_and_still_active(self):
+        self.step()
+        self.intent.return_value = "ask_which_photos"
+        self.reply(text="Which views?")
         self.step()
         self.step()
-        self.assertEqual(self.actions(), ["request", "archive", "followup"])
+        self.assertEqual(self.actions(), ["request", "clarification"])
+        self.assertEqual(self.client.details.call_count, 3)
+
+    def test_changed_photos_hold_stale_draft(self):
+        self.step(False)
+        self.client.details.side_effect = lambda item: dict(active(item), additionalImages=[{"imageUrl":"new"}])
+        self.assertEqual(self.step()["status"], "photos_need_review")
+        self.api.perform.assert_not_called()
+
+    def test_old_draft_without_photo_check_is_held(self):
+        self.step(False)
+        with self.db:
+            self.db.execute("UPDATE evidence SET packet='{}'")
+        self.assertEqual(self.step()["status"], "photos_need_review")
+        self.api.perform.assert_not_called()
+
+    def test_changed_condition_prevents_send(self):
+        self.step(False)
+        self.client.details.side_effect = lambda item: dict(active(item), conditionId="2750")
+        self.assertEqual(self.step()["status"], "listing_unavailable")
+        self.api.perform.assert_not_called()
+
+    def test_availability_timeout_never_dispatches(self):
+        self.step(False)
+        self.client.details.side_effect = requests.Timeout()
+        with self.assertRaises(requests.Timeout):
+            self.step()
+        self.api.perform.assert_not_called()
+        self.assertEqual(self.step(False)["status"], "request_pending")
+
+    def listing_images(self, *ids):
+        paths = [self.path]
+        for i in ids:
+            path = self.root / f"photo{i}.png"
+            path.write_bytes(image(i))
+            paths.append(path)
+        self.photos.return_value = (self.packet, paths)
+
+    def test_individual_listing_corners_skip_messaging(self):
+        self.listing_images(1,2,3,4,4)
+        self.ratings = [rating([c]) for c in reversed(q.CORNERS)]
+        self.sol.return_value = dict(decision="not_clean", cost_usd=.03)
+        report = self.step()
+        self.assertEqual(report["result"]["corner_source"], "listing")
+        self.assertEqual(report["result"]["decision"], "not_clean")
+        self.assertEqual(report["result"]["scope"], "corners_only")
+        self.assertNotIn("corner_messages", report["result"])
+        self.assertEqual(report["jobs"], {"listing_whitening":"graded"})
+        self.assertIsNone(report["request_text"])
+        self.assertEqual(Path(report["result"]["assets"]["TL"]).read_bytes(), image(4))
+        self.step()
+        self.post.assert_called_once()
+        self.sol.assert_called_once()
+        self.api.perform.assert_not_called()
+
+    def test_whole_back_duplicates_and_pairs_do_not_replace_singles(self):
+        self.listing_images(1,2,3,4,5,6)
+        self.ratings = [rating(q.CORNERS, "full"),rating(["TL"]),rating(["TL"]),
+                        rating(["TR"]),rating(["BL","BR"]),rating(["BR"])]
+        report = self.step()
+        self.assertNotEqual(report["listing_quality"]["BL"], "clear")
+        self.assertEqual(self.actions(), ["request"])
+        self.sol.assert_not_called()
+
+    def test_too_few_distinct_photos_no_extra_paid_check(self):
+        self.listing_images(1,2,3,3,3)
+        self.step()
+        self.post.assert_not_called()
+        self.assertEqual(self.actions(), ["request"])
+
+    def test_rejected_listing_never_runs_extra_check(self):
+        self.listing_images(1,2,3,4)
+        self.first.return_value = {"decision":"not_clean"}
+        self.assertEqual(self.step()["status"], "listing_rejected")
+        self.post.assert_not_called()
+        self.api.perform.assert_not_called()
+
+    def test_listing_corner_check_error_holds_outreach(self):
+        self.listing_images(1,2,3,4)
+        self.post.side_effect = requests.Timeout()
+        self.assertEqual(self.step()["status"], "corner_check_failed")
+        self.step()
+        self.post.assert_called_once()
+        self.api.perform.assert_not_called()
 
     def test_wrong_receipt(self):
         self.step()
@@ -223,8 +404,8 @@ class RoutingTests(unittest.TestCase):
         self.step()
         self.intent.return_value = "promise_photos"
         self.reply(text="I'll take photos in 3 days")
-        with patch("two_phase.time.time", return_value=1767225660):
-            self.assertEqual(self.step()["due"], 1767225660 + 3 * 86400)
+        self.assertIsNone(self.step()["due"])
+        self.assertEqual(self.actions(), ["request"])
 
     def test_summary(self):
         pipeline.step(self.db, self.listing, self.client, self.root / self.listing)
@@ -343,7 +524,6 @@ class RoutingTests(unittest.TestCase):
             self.photos.return_value = None
             self.photos.side_effect = self.real_photos
             self.patch("two_phase.prepare_back",return_value=self.packet)
-            pipeline.listing_detail.return_value = (dict(itemId="v1|123456789012|0"),"seller")
             self.first.side_effect = self.real_sol
             self.step()
             body = self.sol.call_args.args[0]

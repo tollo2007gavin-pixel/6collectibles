@@ -6,7 +6,8 @@ The local worker accepts selected 12-digit eBay listing numbers or the folder fr
 
 When the back detector can locate a complete rear photo and prepare its sheet and tips, the worker sends that card to October Sol. It uses gpt-6-sol with high reasoning, eight reference cards and one uncached request per listing. No visibility score, minimum sharpness test or Luna prescreen applies. An unrelated failed image download does not block a valid back.
 
-- **Clean** queues one concise request for sharp close-ups of all four back corners. The worker saves the wording for that listing.
+- **Clean** normally queues one request for sharp close-ups of all four back corners. The worker saves the wording for that listing.
+- When the listing has at least four distinct original photos besides the selected full back, Luna checks those other photos in groups of up to four. This incurs additional vision charges even in preview mode. A separate sharp back close-up for each of the four corners goes straight to the final Sol corner check. No seller request is created. Full-card images, photos with two clear corners, repeated views of the same corner and exact duplicates cannot complete the set. An incomplete set still needs photos. A failed vision check holds outreach for review.
 - **Not clean** stops outreach for that listing.
 - **Needs review**, invalid responses, missing backs and interrupted inspections do not authorize messages.
 
@@ -29,12 +30,12 @@ python two_phase.py --from-run "outputs/card_runs/YOUR_RUN" --env-file "$HOME\6c
 python two_phase.py 123456789012 --send --watch --env-file "$HOME\6collectibles\.env"
 ```
 
-The worker reuses saved verdicts and drafts on restart. It checks for existing conversations on the listing, honors seller opt-outs and avoids repeating unconfirmed sends. Earlier cases from other workflows are held separately. After an HTTP rejection during dispatch, check the eBay response and Sent Messages. Use --resume-sends with --send only after resolving the problem. This clears the queue-wide pause. It does not retry an uncertain send.
+The worker reuses saved verdicts and drafts on restart. It checks for existing conversations on the listing, honors seller opt-outs and avoids repeating unconfirmed sends. Before each request or requested clarification it fetches current eBay details and checks the item, seller, condition, listing dates and stock. Missing or negative stock evidence, ended listings, and identity or condition changes block the send. If the photo URLs changed, or a legacy draft lacks the photo check, the case is held as photos_need_review. Review these holds manually. Earlier cases from other workflows are held separately. After an HTTP rejection during dispatch, check the eBay response and Sent Messages. Use --resume-sends with --send only after resolving the problem. This clears the queue-wide pause. It does not retry an uncertain send.
 
 ## Seller confirmation
 
-Replies must match the original request receipt, conversation, listing, seller and buyer. A promise gets one reminder after 24 hours unless the seller specifies another time. A refusal ends outreach.
+Replies must match the original request receipt, conversation, listing, seller and buyer. Silence and promises never trigger reminders. Starting the updated worker cancels old pending reminder and archive jobs and clears due dates. Monitoring can still collect later replies. A seller who asks which photos are needed can receive a clarification when sending is enabled. A refusal ends outreach.
 
-Only eBay-hosted images attached to the seller's replies can supply corner evidence. The worker ignores listing updates, exact copies of downloaded listing photos, fronts and full-card views. Luna identifies clear back corners across replies. Sol inspects the selected close-ups together after all four corners are covered. The confirmation covers the corners only. Identity checks cannot prove the seller photographed the same physical copy.
+After a request, only eBay-hosted images attached to the seller's replies can supply corner evidence. The worker ignores listing updates, exact copies of downloaded listing photos, fronts and full-card views. Luna identifies clear back corners across replies. Sol inspects the selected close-ups together after all four corners are covered. The report distinguishes listing photos from seller replies and never mixes the two sources. The confirmation covers the corners only. Identity checks cannot prove the seller photographed the same physical copy.
 
 See **outputs/two_phase/summary.csv** for the two verdicts and **outputs/two_phase/ITEM_NUMBER/report.json** for evidence, decisions, source message IDs and pending requests. Treat the queue, seller photos and reports as private. Use one account and one worker per queue. Keep the machine awake during monitoring. Ctrl+C stops the worker. Re-run with the same listings to resume.

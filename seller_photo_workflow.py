@@ -3,7 +3,6 @@ import json
 import re
 import secrets
 import sqlite3
-from seller_timing import promised_due
 
 CORNERS = {"TL", "TR", "BL", "BR"}
 REQUESTS = [
@@ -26,9 +25,6 @@ def request_text(db):
     return secrets.choice([text for text in REQUESTS if text not in recent])
 
 
-FOLLOWUP = "Following up on the corner photos you mentioned. When convenient, could you send clear photos of all four back corners? Thank you."
-
-
 def connect(path):
     db = sqlite3.connect(path, isolation_level="IMMEDIATE")
     db.row_factory = sqlite3.Row
@@ -41,6 +37,10 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS events(listing TEXT,id TEXT,PRIMARY KEY(listing,id));
     CREATE TABLE IF NOT EXISTS photos(listing TEXT,corner TEXT,asset TEXT,PRIMARY KEY(listing,corner));
     CREATE TABLE IF NOT EXISTS jobs(listing TEXT,kind TEXT,payload TEXT,status TEXT DEFAULT 'pending',PRIMARY KEY(listing,kind));
+    -- Retire old reminder schedules without touching receipts or uncertain sends.
+    UPDATE jobs SET status='cancelled' WHERE status='pending' AND kind IN ('followup','archive');
+    UPDATE cases SET status='awaiting_reply', due=NULL WHERE status='archived';
+    UPDATE cases SET due=NULL WHERE due IS NOT NULL;
     """)
     return db
 
@@ -81,7 +81,7 @@ def apply(db, e):
 
         refusal = re.search(r"\b(no thanks|no thank you|stop messaging|leave me alone|not interested|won't send|do not contact|pictures are enough)\b",text) or re.fullmatch(r"\s*(no|nope|nah)[.!\s]*",text)
         if refusal or intent=="decline":
-            status, due = "closed", None
+            status = "closed"
         else:
             # Only upstream listing-matched, quality-checked corner assets belong here.
             for corner, asset in e.get("verified_corners",{}).items():
@@ -91,32 +91,13 @@ def apply(db, e):
             assets = dict(db.execute("SELECT corner,asset FROM photos WHERE listing=?",(listing,)))
             if set(assets)==CORNERS:
                 enqueue(db,listing,"final_whitening",assets)
-                status,due = "grading",None
-            elif (not e.get("media") and not e.get("verified_corners") and "?" not in text
-                  and (intent=="promise_photos" or (intent is None
-                  and re.search(r"\b(?:i'll|i will|i can|we'll|we will) (?:send|take|upload|post|add)\b",text)
-                  ))
-                  and not re.search(r"\b(if|maybe|might|can't|cannot|won't|never)\b",text)):
-                due = promised_due(text,float(e["received_at"]))
-                status = "archived" if due is not None else "awaiting_reply"
-                # A revised promise supersedes a queued reminder that has not been sent.
-                db.execute("DELETE FROM jobs WHERE listing=? AND kind='followup' AND status IN ('pending','cancelled')",(listing,))
-                if due is not None and e.get("thread"):
-                    enqueue(db,listing,"archive",{"thread":e["thread"]})
+                status = "grading"
             else:
-                status,due = "awaiting_reply",None
+                status = "awaiting_reply"
                 db.execute("UPDATE jobs SET status='cancelled' WHERE listing=? AND kind IN ('followup','archive','clarification') AND status='pending'",(listing,))
         if (intent=="ask_which_photos" and status=="awaiting_reply" and e.get("thread")
                 and not e.get("media") and not e.get("verified_corners")):
             enqueue(db,listing,"clarification",{"thread":e["thread"],"text":"One clear close-up of each back corner would help: top left, top right, bottom left, and bottom right. Please include the curved edge in each photo. Thank you."})
-        db.execute("UPDATE cases SET status=?,due=? WHERE listing=?",(status,due,listing))
+        db.execute("UPDATE cases SET status=?,due=NULL WHERE listing=?",(status,listing))
         if status in ("closed","grading","graded"):
             db.execute("UPDATE jobs SET status='cancelled' WHERE listing=? AND kind IN ('request','followup','archive','clarification') AND status='pending'",(listing,))
-
-
-def tick(db, now):
-    with db:
-        for row in db.execute("SELECT * FROM cases WHERE status='archived' AND due<=?",(now,)).fetchall():
-            thread=db.execute("SELECT thread FROM threads WHERE listing=?",(row["listing"],)).fetchone()
-            enqueue(db,row["listing"],"followup",{"seller":row["seller"],"text":FOLLOWUP,"thread":thread[0] if thread else None})
-            db.execute("UPDATE cases SET status='awaiting_reply',due=NULL WHERE listing=?",(row["listing"],))

@@ -13,7 +13,7 @@ import requests
 
 from card_runner import ROOT, Settings, prepare_back, run, yellow
 from card_utils import whitening_score
-from ebay_messages import EbayMessages
+from ebay_messages import EbayMessages, available_listing
 
 RESULTS = ROOT / "outputs" / "seller_message_pilot"
 REQUEST = "Hi, could you send a sharp close-up of each of the four back corners of this card? Please include the curved edges in focus. Thank you!"
@@ -92,7 +92,7 @@ def send(listing, confirmed):
     finally:
         client.close()
 
-    return send_request(listing, seller)
+    return send_request(listing, seller, require_near_mint=True)
 
 
 def validate_send(listing, confirmed):
@@ -109,12 +109,19 @@ def send_direct(listing, seller, confirmed):
     return send_request(listing, seller)
 
 
-def send_request(listing, seller):
+def send_request(listing, seller, *, require_near_mint=False):
     api = EbayMessages.configured("production")
     if api.has_conversation(other_party_username=seller) or api.has_conversation(
         reference_type="LISTING", reference_id=listing
     ):
         raise ValueError("An eBay conversation already exists for this seller or listing")
+    client = yellow.EbayClient(ROOT)
+    try:
+        detail = available_listing(client, listing, seller)
+        if require_near_mint and not yellow.is_near_mint_ungraded(detail):
+            raise ValueError("Listing condition changed")
+    finally:
+        client.close()
     reserve("seller", seller.casefold())
     reserve("listing", listing)
     try:

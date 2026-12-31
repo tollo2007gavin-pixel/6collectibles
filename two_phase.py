@@ -1,4 +1,4 @@
-"""Grade a detected listing back with October Sol. Ask for corners only after a clean result."""
+"""Inspect listing backs and request missing corner evidence only after a clean result."""
 import argparse
 import csv
 from datetime import datetime, timezone
@@ -11,11 +11,11 @@ import time
 from dotenv import load_dotenv
 
 from card_runner import ROOT, Settings, load_bank, luna, prepare_back, yellow
-from ebay_messages import EbayMessages
+from ebay_messages import EbayMessages, ListingUnavailable, available_listing
 import photo_quality as quality
 import sol_whitening as sol
 import requests
-from seller_photo_workflow import apply, connect, enqueue, request_text, tick
+from seller_photo_workflow import apply, connect, enqueue, request_text
 from seller_reply_intent import interpret, DEFAULT_REPLY_MODEL
 
 
@@ -36,12 +36,12 @@ def database(folder):
     return db
 
 
-def listing_detail(client, listing, expected=None):
+def listing_detail(client, listing):
     item = f"v1|{listing}|0"
     detail = client.details(item)
     seller = (detail.get("seller") or {}).get("username", "").casefold()
     end = detail.get("itemEndDate")
-    if (detail.get("itemId") != item or not seller or (expected and expected != seller)
+    if (detail.get("itemId") != item or not seller
             or not yellow.is_near_mint_ungraded(detail)
             or (end and datetime.fromisoformat(end.replace("Z", "+00:00")) <= datetime.now(timezone.utc))):
         raise ValueError("Listing eligibility or seller could not be confirmed")
@@ -62,6 +62,26 @@ def confirmed_clean(result):
             and len(stages) == 1 and stages[0].get("decision") == "clean"
             and not stages[0].get("invalid")
             and result.get("provenance", {}).get("requested_model") == sol.MODEL)
+
+
+def photo_urls(detail):
+    images = [detail.get("image"), *(detail.get("additionalImages") or [])]
+    return sorted({image["imageUrl"] for image in images if image and image.get("imageUrl")})
+
+
+def individual_corners(records):
+    # Each of the four positions needs its own distinct close-up. Whole-card
+    # views and photos showing two clear corners cannot substitute for singles.
+    return {key: row for key, row in corner_views(records).items()
+            if sum(row[c] == "clear" for c in quality.CORNERS) == 1}
+
+
+def inspect_listing_corners(packet, originals):
+    context = quality.digest(packet["context"])
+    candidates = [path for digest, path in originals.items() if digest != context]
+    if len(candidates) < len(quality.CORNERS):
+        return {}
+    return quality.inspect(candidates, {})
 
 
 def start(db, listing, client, folder):
@@ -86,10 +106,23 @@ def start(db, listing, client, folder):
     else:
         result = dict(decision="not_run", reason=packet.get("reason", "no_viable_back"))
         status = "no_viable_back"
+    assets = {}
+    if confirmed_clean(result):
+        packet["photo_urls"] = photo_urls(detail)
+        try:
+            packet["listing_views"] = inspect_listing_corners(packet, originals)
+            _, assets = quality.choose(individual_corners(packet["listing_views"]))
+        except (requests.RequestException, ValueError, OSError, KeyError, TypeError, IndexError, RuntimeError):
+            # Do not send a request or replay the paid classification on failure.
+            status = "corner_check_failed"
     with db:
         db.execute("UPDATE listing_checks SET assessment=? WHERE listing=?", (json.dumps(result), listing))
-        if confirmed_clean(result):
-            if db.execute("SELECT 1 FROM opted_out WHERE seller=?", (seller,)).fetchone():
+        if confirmed_clean(result) and status != "corner_check_failed":
+            db.execute("UPDATE evidence SET packet=? WHERE listing=?", (json.dumps(packet), listing))
+            if set(assets) == set(quality.CORNERS):
+                status = "grading"
+                enqueue(db, listing, "listing_whitening", assets)
+            elif db.execute("SELECT 1 FROM opted_out WHERE seller=?", (seller,)).fetchone():
                 status = "closed"
             else:
                 status = "awaiting_reply"
@@ -251,20 +284,36 @@ def dispatch(db, listing, seller, client, api):
 
 def _send_pending(db, listing, seller, client, api):
     for kind, raw in db.execute("SELECT kind,payload FROM jobs WHERE listing=? AND status='pending' "
-                                "AND kind!='final_whitening'", (listing,)).fetchall():
-        listing_detail(client, listing, seller)
+                                "AND kind IN ('request','clarification')", (listing,)).fetchall():
         if kind == "request" and api.has_conversation(reference_type="LISTING", reference_id=listing):
             with db:
                 db.execute("UPDATE jobs SET status='existing_conversation' WHERE listing=? AND kind=?",
                            (listing, kind))
             continue
+        payload = json.loads(raw)
+        packet = json.loads(db.execute("SELECT packet FROM evidence WHERE listing=?", (listing,)).fetchone()[0])
+        try:
+            detail = available_listing(client, listing, seller)
+            if not yellow.is_near_mint_ungraded(detail) or (kind == "request" and payload["seller"] != seller):
+                raise ListingUnavailable("Listing condition or recipient changed")
+        except ListingUnavailable:
+            hold = "listing_unavailable"
+        else:
+            # Do not send a stale draft if the seller has since added photos.
+            hold = None if packet.get("photo_urls") == photo_urls(detail) else "photos_need_review"
+        if hold:
+            with db:
+                db.execute("UPDATE jobs SET status=? WHERE listing=? AND kind=? AND status='pending'",
+                           (hold, listing, kind))
+                db.execute("UPDATE cases SET status=? WHERE listing=?", (hold, listing))
+            return
         with db:
             if not db.execute("UPDATE jobs SET status='sending' WHERE listing=? AND kind=? AND status='pending'",
                               (listing, kind)).rowcount:
                 continue
         # Persist reservation before network I/O. An uncertain send requires reconciliation.
-        receipt = api.perform(listing, kind, json.loads(raw))
-        if kind != "archive" and not re.fullmatch(r"[A-Za-z0-9_.:-]+", receipt.get("messageId") or ""):
+        receipt = api.perform(listing, kind, payload)
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", receipt.get("messageId") or ""):
             raise ValueError("Unconfirmed send")
         with db:
             if kind == "request":
@@ -274,33 +323,43 @@ def _send_pending(db, listing, seller, client, api):
 
 def finish(db, listing, folder):
     row = db.execute("SELECT * FROM evidence JOIN jobs USING(listing) WHERE listing=? "
-                     "AND kind='final_whitening' AND status='pending'", (listing,)).fetchone()
+                     "AND kind IN ('final_whitening','listing_whitening') AND status='pending'", (listing,)).fetchone()
     if not row:
         return
-    records = json.loads(row["replies"])
+    kind = row["kind"]
     refs = luna.references(load_bank("luna_references.json"), listing)
     assets = json.loads(row["payload"])
-    verified = message_sources(db, listing, folder)
-    if set(assets) != set(quality.CORNERS) or assets != quality.choose(corner_views(records))[1]:
+    if kind == "listing_whitening":
+        records = individual_corners(json.loads(row["packet"])["listing_views"])
+        originals = json.loads(row["originals"])
+        for digest, record in records.items():
+            if originals.get(digest) != record["path"] or quality.digest(record["path"]) != digest:
+                raise ValueError("Listing close-up identity check failed")
+    else:
+        records = corner_views(json.loads(row["replies"]))
+        verified = message_sources(db, listing, folder)
+        for key, record in records.items():
+            if (key not in verified or verified[key] != record.get("source")
+                    or verified[key]["path"] != record["path"]):
+                raise ValueError("Evidence is not from this seller reply")
+    if set(assets) != set(quality.CORNERS) or assets != quality.choose(records)[1]:
         raise ValueError("Corner assignment changed")
-    for key, record in records.items():
-        if (key not in verified or verified[key] != record.get("source")
-                or verified[key]["path"] != record["path"]):
-            raise ValueError("Evidence is not from this seller reply")
     with db:
-        if not db.execute("UPDATE jobs SET status='inspecting' WHERE listing=? AND kind='final_whitening' "
-                          "AND status='pending'", (listing,)).rowcount:
+        if not db.execute("UPDATE jobs SET status='inspecting' WHERE listing=? AND kind=? "
+                          "AND status='pending'", (listing, kind)).rowcount:
             return
     assets = {corner: assets[corner] for corner in quality.CORNERS}
-    result = quality.grade({}, corner_views(records), assets, refs)
+    result = quality.grade({}, records, assets, refs)
     result["phase"] = 2
-    result["corner_messages"] = {corner: verified[quality.digest(path)]["event"]
-                                 for corner, path in assets.items()}
+    result["corner_source"] = "listing" if kind == "listing_whitening" else "seller_reply"
+    if kind == "final_whitening":
+        result["corner_messages"] = {corner: verified[quality.digest(path)]["event"]
+                                     for corner, path in assets.items()}
     result["assets"] = assets
     status = "graded" if result["decision"] in ("clean", "not_clean") else "needs_review"
     with db:
         db.execute("UPDATE evidence SET result=? WHERE listing=?", (json.dumps(result), listing))
-        db.execute("UPDATE jobs SET status=? WHERE listing=? AND kind='final_whitening'", (status, listing))
+        db.execute("UPDATE jobs SET status=? WHERE listing=? AND kind=?", (status, listing, kind))
         db.execute("UPDATE cases SET status=? WHERE listing=?", (status, listing))
 
 
@@ -312,14 +371,13 @@ def step(db, listing, client, folder, api=None, send=False):
         start(db, listing, client, folder)
     first = assessment(db, listing)
     seller = case()["seller"]
-    if case()["status"] in ("awaiting_reply", "archived"):
+    if case()["status"] == "awaiting_reply":
         requested = db.execute("SELECT 1 FROM receipts WHERE listing=?", (listing,)).fetchone()
         if api is None and (requested or send):
             api = EbayMessages.configured("production")
         if requested and api and poll(db, api, listing, seller):
-            if case()["status"] in ("awaiting_reply", "archived"):
+            if case()["status"] == "awaiting_reply":
                 collect(db, listing, seller, folder)
-                tick(db, time.time())
                 if send:
                     dispatch(db, listing, seller, client, api)
         elif not requested and send:
@@ -327,11 +385,13 @@ def step(db, listing, client, folder, api=None, send=False):
     finish(db, listing, folder)
     row = db.execute("SELECT * FROM evidence WHERE listing=?", (listing,)).fetchone()
     replies = json.loads(row["replies"])
+    listing_views = json.loads(row["packet"]).get("listing_views", {})
     job = db.execute("SELECT payload FROM jobs WHERE listing=? AND kind='request'", (listing,)).fetchone()
     report = dict(listing=listing, status=case()["status"], due=case()["due"],
                   jobs=dict(db.execute("SELECT kind,status FROM jobs WHERE listing=?", (listing,))),
                   mode="october_clean_first", listing_result=first, request_text=json.loads(job[0])["text"] if job else None,
-                  reply_quality=quality.choose(corner_views(replies))[0], reply_sources=replies,
+                  listing_quality=quality.choose(individual_corners(listing_views))[0],
+                  listing_sources=listing_views, reply_quality=quality.choose(corner_views(replies))[0], reply_sources=replies,
                   result=json.loads(row["result"]) if row["result"] else None)
     if not report["result"] and report["status"] == "awaiting_reply":
         if report["jobs"].get("request") != "sent":
@@ -351,17 +411,16 @@ def write_summary(root):
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["Listing", "Listing verdict", "Status", "Clear seller corners",
-                         "Phase", "Seller corner verdict", "Scope", "Message request", "Follow-up (UTC)"])
+                         "Phase", "Corner verdict", "Scope", "Message request", "Clear listing corners", "Corner source"])
         for report in reports:
             record = json.loads(report.read_text(encoding="utf-8"))
             if record.get("mode") != "october_clean_first":
                 continue
             result = record["result"] or {}
             count = list(record["reply_quality"].values()).count("clear")
-            due = record["due"]
             writer.writerow([record["listing"], record["listing_result"]["decision"], record["status"], count, result.get("phase"),
                              result.get("decision"), result.get("scope"), record["jobs"].get("request"),
-                             datetime.fromtimestamp(due, timezone.utc).isoformat() if due else None])
+                             list(record.get("listing_quality", {}).values()).count("clear"), result.get("corner_source")])
 
 
 def centering_passes(folder):
@@ -415,7 +474,7 @@ def main():
                         result = report["result"] or {}
                         print(listing, report["listing_result"]["decision"], report["status"], result.get("decision", ""), result.get("scope", ""),
                               report["jobs"], flush=True)
-                        waiting |= report["status"] in ("awaiting_reply", "archived", "insufficient_seller_photos")
+                        waiting |= report["status"] in ("awaiting_reply", "insufficient_seller_photos")
                     except Exception as exc:
                         pause = db.execute("SELECT reason FROM sent_pause").fetchone()
                         if pause:
