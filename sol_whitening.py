@@ -39,19 +39,37 @@ SYSTEM = (
 
 def classify(context, sheet, tips, refs, *, caller=None):
     """Inspect one back and account for a single model response."""
+    images = {"context": context, "sheet": sheet, "tips": tips}
+    return _inspect(images, refs, SYSTEM, caller)
+
+
+def classify_views(views, refs, *, caller=None):
+    """Grade only the selected views, once each, for one listing."""
+    images = {", ".join(labels): path for path, labels in views.items()}
+    system = SYSTEM.replace(
+        "The supplied sheet contains four corners and four edge strips of one photo; repeated appearances are the same evidence.",
+        "The target consists of labelled original views of one listing. Verify coverage yourself. "
+        "Return needs_review for ambiguous orientation, inconsistent cards, duplicate corners "
+        "in place of distinct corners, or insufficient detail.")
+    if not any("straight edges" in label for label in images):
+        system += (" Scope override: assess only the four corner curves and adjacent blue borders. "
+                   "Ignore instructions to inspect straight edges. Clean applies only to corners.")
+    return _inspect(images, refs, system, caller, multiple=True)
+
+
+def _inspect(images, refs, system, caller, multiple=False):
     started = time.perf_counter()
     stages = []
     result = {"decision": "needs_review", "stages": stages, "cost_usd": 0}
     try:
-        images = {"context": context, "sheet": sheet, "tips": tips}
-        if not all(images.values()):
+        if not images or not all(images.values()):
             raise ValueError("Sol requires the original back, edge sheet and corner tips")
         result["provenance"] = {
             "pipeline": "sol-october-uncached-v1",
             "requested_model": MODEL,
             "reasoning_effort": "high",
-            "prompt_sha256": hashlib.sha256(SYSTEM.encode()).hexdigest(),
-            "input_mode": "validated_crops",
+            "prompt_sha256": hashlib.sha256(system.encode()).hexdigest(),
+            "input_mode": "selected_views" if multiple else "validated_crops",
             "input_sha256": {
                 label: hashlib.sha256(Path(filename).read_bytes()).hexdigest()
                 for label, filename in images.items()
@@ -62,10 +80,21 @@ def classify(context, sheet, tips, refs, *, caller=None):
             ],
             "prompt_cache": "disabled",
         }
-        body = luna.request(context, sheet, tips, refs)
+        if multiple:
+            content = []
+            for ref in refs:
+                content.extend([dict(type="text", text="Other reference card: " + ref["label"]),
+                                luna.image(ref["path"])])
+            for label, path in images.items():
+                content.extend([dict(type="text", text="TARGET view for " + label), luna.image(path)])
+            body = dict(messages=[dict(role="system"), dict(role="user", content=content)],
+                        response_format=dict(type="json_schema", json_schema=dict(
+                            name="whitening", strict=True, schema=luna.SCHEMA)))
+        else:
+            body = luna.request(**images, refs=refs)
         body.update(model=MODEL, reasoning_effort="high", max_completion_tokens=4500,
                     prompt_cache_options={"mode": "explicit"})
-        body["messages"][0]["content"] = SYSTEM
+        body["messages"][0]["content"] = system
         stage = (caller or luna.call)(body)
         stages.append(stage)
         result["cost_usd"] = stage["cost_usd"]

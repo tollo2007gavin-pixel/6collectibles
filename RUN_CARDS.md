@@ -252,3 +252,5 @@ The edge strategy uses three blue silhouettes plus a 4%-of-crop safety margin (2
 With the new strategy, the main review shows retained candidates; expand **Show edge uncertainty and all excluded candidates** to see amber uncertainty and B/G/T labels. All exclusions remain in results.json. Corners with unresolved edges are explicitly noted.
 
 Fallback code is preserved at tag **pixel-fallback-before-edge-uncertainty** (commit b908443). Selecting legacy restores the old decision behavior without reverting the repository. To reproduce the old experiment exactly, also keep the same photos, geometry, size, percentage, and grain setting.
+
+For automatic photo checks, seller requests and follow-up grading after centering, see [Two-phase whitening](TWO_PHASE.md).

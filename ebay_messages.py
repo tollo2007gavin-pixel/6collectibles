@@ -39,9 +39,9 @@ class EbayMessages:
         self.http.headers["Authorization"] = "Bearer " + user_token
         self.base = self.host(environment)+"/commerce/message/v1"
 
-    def conversations(self, offset):
+    def conversations(self, offset, **filters):
         response = self.http.get(self.base+"/conversation",
-            params={"conversation_type":"FROM_MEMBERS","offset":offset,"limit":10},timeout=30)
+            params={"conversation_type":"FROM_MEMBERS","offset":offset,"limit":10,**filters},timeout=30)
         response.raise_for_status()
         return response.json()
 
